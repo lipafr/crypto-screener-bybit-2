@@ -79,8 +79,6 @@ ehthumbs.db
 Thumbs.db
 Desktop.ini
 
-# Docker
-.dockerignore
 
 # Testing
 .pytest_cache/
