@@ -1,0 +1,94 @@
+version: '3.8'
+
+services:
+  # ============================================
+  # Backend: FastAPI + Screener Engine
+  # ============================================
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    
+    container_name: crypto_screener_backend
+    
+    restart: unless-stopped
+    
+    # Переменные окружения из .env файла
+    env_file:
+      - .env
+    
+    # Volumes для персистентности данных
+    volumes:
+      - ./data:/data           # SQLite база данных
+      - ./logs:/logs           # Логи приложения
+    
+    # Порты
+    ports:
+      - "8000:8000"            # API endpoint
+    
+    # Health check для мониторинга
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    
+    # Логирование
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    
+    # Сеть
+    networks:
+      - screener-network
+
+  # ============================================
+  # Frontend: Nginx + Static Files
+  # ============================================
+  frontend:
+    image: nginx:alpine
+    
+    container_name: crypto_screener_frontend
+    
+    restart: unless-stopped
+    
+    # Volumes
+    volumes:
+      - ./frontend:/usr/share/nginx/html:ro     # Статические файлы (read-only)
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro  # Nginx конфигурация
+    
+    # Порты
+    ports:
+      - "3000:80"              # Веб-интерфейс
+    
+    # Зависимости
+    depends_on:
+      - backend
+    
+    # Логирование
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+    
+    # Сеть
+    networks:
+      - screener-network
+
+# ============================================
+# Сети
+# ============================================
+networks:
+  screener-network:
+    driver: bridge
+
+# ============================================
+# Volumes (опционально - для явного объявления)
+# ============================================
+volumes:
+  data:
+  logs:
