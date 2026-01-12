@@ -11,6 +11,7 @@ import logging
 from typing import Optional
 from telegram import Bot
 from telegram.error import TelegramError
+from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +47,10 @@ class TelegramNotifier:
         from telegram.request import HTTPXRequest
         request = HTTPXRequest(
             connection_pool_size=8,
-            connect_timeout=30.0,  # Increased from default 5s
-            read_timeout=30.0,     # Increased from default 5s
-            write_timeout=30.0,    # Increased from default 5s
-            pool_timeout=30.0      # Increased from default 1s
+            connect_timeout=30.0,
+            read_timeout=30.0,
+            write_timeout=30.0,
+            pool_timeout=30.0
         )
         self.bot = Bot(token=bot_token, request=request)
         
@@ -86,22 +87,41 @@ class TelegramNotifier:
         volume_period = data['volume_period']
         volume_24h = data['volume_24h']
         
+        # Candle range data
+        first_candle_time = data.get('first_candle_timestamp')
+        last_candle_time = data.get('last_candle_timestamp')
+        
         # Emoji based on direction
         emoji = "🚀" if price_change > 0 else "📉"
         
         # Format market name
         market_name = "Spot" if market == "spot" else "Futures"
         
+        # Current time
+        now = datetime.now(timezone.utc)
+        event_time = now.strftime('%d.%m.%Y %H:%M:%S UTC')
+        
         message = f"""{emoji} Сработал фильтр: "{filter_name}"
+⏰ Время: {event_time}
 
 💰 Пара: {symbol}
 📊 Рынок: {market_name}
+
 📈 Изменение: {price_change:+.2f}%
 💵 Цена: ${price_from:.4f} → ${price_to:.4f}
 📦 Объём: ${volume_period:,.0f}
-📊 Объём 24ч: ${volume_24h:,.0f}
+📊 Объём 24ч: ${volume_24h:,.0f}"""
 
-🔗 Bybit: {url}"""
+        # Add candle range information if timestamps are available
+        if first_candle_time and last_candle_time:
+            first_dt = datetime.fromtimestamp(first_candle_time, tz=timezone.utc)
+            last_dt = datetime.fromtimestamp(last_candle_time, tz=timezone.utc)
+            
+            message += f"\n\n📊 Диапазон расчёта:"
+            message += f"\n   🕐 Начало: {first_dt.strftime('%H:%M')} | Цена: ${price_from:.4f}"
+            message += f"\n   🕐 Конец: {last_dt.strftime('%H:%M')} | Цена: ${price_to:.4f}"
+        
+        message += f"\n\n🔗 Bybit: {url}"
         
         return message
     
@@ -136,21 +156,40 @@ class TelegramNotifier:
         price_from = data.get('price_from')
         price_to = data.get('price_to')
         
+        # Candle range data (timestamps of first and last candles)
+        first_candle_time = data.get('first_candle_timestamp')
+        last_candle_time = data.get('last_candle_timestamp')
+        
         # Format market name
         market_name = "Spot" if market == "spot" else "Futures"
         
+        # Current time
+        now = datetime.now(timezone.utc)
+        event_time = now.strftime('%d.%m.%Y %H:%M:%S UTC')
+        
         message = f"""🔥 Сработал фильтр: "{filter_name}"
+⏰ Время: {event_time}
 
 💰 Пара: {symbol}
 📊 Рынок: {market_name}
+
 📈 Всплеск объёма: {spike_coef:.1f}x
 📦 Текущий объём: ${current_vol:,.0f}
 📊 Средний объём: ${avg_vol:,.0f}
 📊 Объём 24ч: ${volume_24h:,.0f}"""
         
         # Add price change if present
-        if price_change is not None and price_from is not None:
-            message += f"\n💵 Цена: ${price_from:.4f} → ${price_to:.4f} ({price_change:+.2f}%)"
+        if price_change is not None and price_from is not None and price_to is not None:
+            message += f"\n\n💵 Цена: ${price_from:.4f} → ${price_to:.4f} ({price_change:+.2f}%)"
+            
+            # Add candle range information if timestamps are available
+            if first_candle_time and last_candle_time:
+                first_dt = datetime.fromtimestamp(first_candle_time, tz=timezone.utc)
+                last_dt = datetime.fromtimestamp(last_candle_time, tz=timezone.utc)
+                
+                message += f"\n📊 Диапазон расчёта:"
+                message += f"\n   🕐 Начало: {first_dt.strftime('%H:%M')} | Цена: ${price_from:.4f}"
+                message += f"\n   🕐 Конец: {last_dt.strftime('%H:%M')} | Цена: ${price_to:.4f}"
         
         message += f"\n\n🔗 Bybit: {url}"
         
@@ -207,7 +246,7 @@ class TelegramNotifier:
             await self.bot.send_message(
                 chat_id=self.chat_id,
                 text=message,
-                parse_mode=None,  # Plain text (no HTML/Markdown)
+                parse_mode=None,
                 disable_web_page_preview=True
             )
             
@@ -255,36 +294,28 @@ Crypto Screener успешно подключен к Telegram!
             )
             
             logger.info("✅ Test message sent successfully")
-            
             return True
             
         except TelegramError as e:
-            logger.error(
-                f"❌ Telegram error sending test message: {e}",
-                exc_info=True
-            )
+            logger.error(f"❌ Telegram error: {e}", exc_info=True)
             return False
         
         except Exception as e:
-            logger.error(
-                f"❌ Unexpected error sending test message: {e}",
-                exc_info=True
-            )
+            logger.error(f"❌ Error: {e}", exc_info=True)
             return False
     
-    async def close(self) -> None:
-        """Close bot connection."""
-        # Telegram bot doesn't need explicit closing
-        logger.debug("Telegram notifier closed")
+    async def close(self):
+        """Close bot session."""
+        try:
+            await self.bot.close()
+            logger.info("✅ Telegram bot closed")
+        except Exception as e:
+            logger.error(f"Error closing bot: {e}")
 
-
-# ============================================
-# Convenience Functions
-# ============================================
 
 def create_notifier(bot_token: str, chat_id: str) -> TelegramNotifier:
     """
-    Create Telegram notifier instance.
+    Factory function to create TelegramNotifier instance.
     
     Args:
         bot_token: Telegram bot token
@@ -294,74 +325,7 @@ def create_notifier(bot_token: str, chat_id: str) -> TelegramNotifier:
         TelegramNotifier instance
     
     Examples:
-        >>> notifier = create_notifier("123456:ABC...", "123456789")
+        >>> notifier = create_notifier("123:ABC", "456789")
         >>> await notifier.send_test_message()
     """
     return TelegramNotifier(bot_token, chat_id)
-
-
-if __name__ == "__main__":
-    import asyncio
-    import os
-    
-    async def test_notifier():
-        """Test Telegram notifier."""
-        print("=" * 50)
-        print("Telegram Notifier Test")
-        print("=" * 50)
-        
-        # Get credentials from environment
-        bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
-        chat_id = os.getenv("TELEGRAM_CHAT_ID")
-        
-        if not bot_token or not chat_id:
-            print("⚠️  Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID env vars")
-            return
-        
-        try:
-            notifier = create_notifier(bot_token, chat_id)
-            
-            # Test message
-            print("\n📤 Sending test message...")
-            success = await notifier.send_test_message()
-            
-            if success:
-                print("✅ Test message sent!")
-            else:
-                print("❌ Test message failed")
-            
-            # Test trigger notification
-            print("\n📤 Sending trigger notification...")
-            
-            test_data = {
-                'price_change_percent': 7.3,
-                'price_from': 142.50,
-                'price_to': 152.90,
-                'volume_period': 245000,
-                'volume_24h': 1200000
-            }
-            
-            success = await notifier.send_trigger_notification(
-                filter_name="Test Filter",
-                filter_type="price_change",
-                symbol="SOL/USDT",
-                market="spot",
-                data=test_data,
-                url="https://www.bybit.com/trade/spot/SOL/USDT"
-            )
-            
-            if success:
-                print("✅ Trigger notification sent!")
-            else:
-                print("❌ Trigger notification failed")
-            
-            await notifier.close()
-            
-        except ValueError as e:
-            print(f"❌ Configuration error: {e}")
-        except Exception as e:
-            print(f"❌ Error: {e}")
-        
-        print("\n" + "=" * 50)
-    
-    asyncio.run(test_notifier())

@@ -98,34 +98,40 @@ class FilterChecker:
         price_new = candles[-1]['close']
         
         if price_old == 0:
-            logger.warning("Price old is 0, cannot calculate percentage")
+            logger.debug("Price old is zero")
             return False, None
         
         price_change_percent = ((price_new - price_old) / price_old) * 100
         
         # ============================================
-        # 2. Check direction
+        # 2. Check if change meets minimum threshold
+        # ============================================
+        if abs(price_change_percent) < min_change_percent:
+            logger.debug(
+                f"Price change {price_change_percent:.2f}% < "
+                f"minimum {min_change_percent:.2f}%"
+            )
+            return False, None
+        
+        # ============================================
+        # 3. Check direction
         # ============================================
         if direction == 'up' and price_change_percent < 0:
+            logger.debug(f"Direction 'up' but change is negative: {price_change_percent:.2f}%")
             return False, None
         
         if direction == 'down' and price_change_percent > 0:
-            return False, None
-        
-        # ============================================
-        # 3. Check minimum change
-        # ============================================
-        if abs(price_change_percent) < min_change_percent:
+            logger.debug(f"Direction 'down' but change is positive: {price_change_percent:.2f}%")
             return False, None
         
         # ============================================
         # 4. Calculate volume during period
         # ============================================
-        volume_period = sum(candle['volume'] for candle in candles)
+        volume_period = sum(c['volume'] for c in candles)
         
         if volume_period < min_volume_period:
             logger.debug(
-                f"Volume period ${volume_period:,.0f} < "
+                f"Volume ${volume_period:,.0f} < "
                 f"minimum ${min_volume_period:,.0f}"
             )
             return False, None
@@ -157,7 +163,10 @@ class FilterChecker:
             'price_from': round(price_old, 8),
             'price_to': round(price_new, 8),
             'volume_period': round(volume_period, 2),
-            'volume_24h': round(volume_24h, 2)
+            'volume_24h': round(volume_24h, 2),
+            # НОВЫЕ ПОЛЯ: временные метки первой и последней свечи
+            'first_candle_timestamp': candles[0]['timestamp'],
+            'last_candle_timestamp': candles[-1]['timestamp']
         }
         
         logger.info(
@@ -349,6 +358,9 @@ class FilterChecker:
             trigger_data['price_change_percent'] = round(price_change_percent, 2)
             trigger_data['price_from'] = round(current_period_candles[0]['close'], 8)
             trigger_data['price_to'] = round(current_period_candles[-1]['close'], 8)
+            # НОВЫЕ ПОЛЯ: временные метки первой и последней свечи текущего периода
+            trigger_data['first_candle_timestamp'] = current_period_candles[0]['timestamp']
+            trigger_data['last_candle_timestamp'] = current_period_candles[-1]['timestamp']
         
         logger.info(
             f"🎯 TRIGGERED: Volume spike {actual_coefficient:.2f}x, "
