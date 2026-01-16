@@ -420,10 +420,23 @@ class ScreenerEngine:
                 trigger_data, notified=False
             )
             
+            # Get CoinGecko data if enabled
+            cg_data = None
+            try:
+                from backend.config import settings
+                if settings.should_use_coingecko():
+                    from ..main import app
+                    if hasattr(app.state, 'cg_sync') and app.state.cg_sync:
+                        cg_data = await app.state.cg_sync.get_market_cap_for_symbol(symbol)
+                        if cg_data:
+                            logger.debug(f"   📊 Got CoinGecko data for {symbol}")
+            except Exception as e:
+                logger.debug(f"   ⚠️  Could not get CoinGecko data: {e}")
+            
             # Send Telegram notification
             success = await self.notifier.send_trigger_notification(
                 filter_name, filter_type, symbol, market,
-                trigger_data, url
+                trigger_data, url, cg_data
             )
             
             # Update notification status

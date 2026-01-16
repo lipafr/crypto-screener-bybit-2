@@ -1,106 +1,151 @@
-"""
-Notifications Module
-~~~~~~~~~~~~~~~~~~~~
-
-Telegram bot notifications for filter triggers.
-
-Sends formatted messages to Telegram when filters are triggered.
-"""
-
-import logging
-from typing import Optional
-from telegram import Bot
-from telegram.error import TelegramError
 from datetime import datetime, timezone
+from typing import Optional
 
-logger = logging.getLogger(__name__)
+from telegram.error import TelegramError
+
+from backend.screener.coingecko import (
+    format_large_number,
+    format_time_ago,
+)
 
 
 class TelegramNotifier:
-    """
-    Telegram notification sender.
-    
-    Sends formatted messages about filter triggers to Telegram chat.
-    """
-    
-    def __init__(self, bot_token: str, chat_id: str):
-        """
-        Initialize Telegram notifier.
-        
-        Args:
-            bot_token: Telegram bot token from @BotFather
-            chat_id: Telegram chat ID to send messages to
-        
-        Raises:
-            ValueError: If bot_token or chat_id is invalid
-        """
-        if not bot_token or bot_token == "your_bot_token_here":
-            raise ValueError("Invalid Telegram bot token")
-        
-        if not chat_id or chat_id == "your_chat_id_here":
-            raise ValueError("Invalid Telegram chat ID")
-        
-        self.bot_token = bot_token
+    def __init__(self, bot, chat_id: str, logger):
+        self.bot = bot
         self.chat_id = chat_id
-        
-        # Create bot with increased timeout for Docker/Windows
-        from telegram.request import HTTPXRequest
-        request = HTTPXRequest(
-            connection_pool_size=8,
-            connect_timeout=30.0,
-            read_timeout=30.0,
-            write_timeout=30.0,
-            pool_timeout=30.0
-        )
-        self.bot = Bot(token=bot_token, request=request)
-        
-        logger.info(f"✅ Telegram notifier initialized (chat_id: {chat_id})")
-    
-    # ============================================
-    # Message Formatting
-    # ============================================
-    
+        self.logger = logger
+
+    # ============================================================
+    # Generic send
+    # ============================================================
+    async def send_message(
+        self,
+        message: str,
+        parse_mode: str = "HTML",
+    ) -> bool:
+        try:
+            await self.bot.send_message(
+                chat_id=self.chat_id,
+                text=message,
+                parse_mode=parse_mode,
+                disable_web_page_preview=True,
+            )
+
+            self.logger.info("✅ Telegram message sent")
+            return True
+
+        except TelegramError as e:
+            self.logger.error(f"❌ Telegram error: {e}", exc_info=True)
+            return False
+
+        except Exception as e:
+            self.logger.error(f"❌ Unexpected error: {e}", exc_info=True)
+            return False
+
+    # ============================================================
+    # CoinGecko formatter
+    # ============================================================
+    def _format_coingecko_data(self, cg_data: dict) -> str:
+        if not cg_data:
+            return ""
+
+        try:
+            lines = ["\n──────────────────────────────"]
+            lines.append("📊 <b>CoinGecko Data:</b>")
+
+            market_cap = cg_data.get("market_cap")
+            market_cap_rank = cg_data.get("market_cap_rank")
+
+            if market_cap and market_cap_rank:
+                lines.append(
+                    f"💎 Market Cap: {format_large_number(market_cap)} (#{market_cap_rank})"
+                )
+
+            mc_change = cg_data.get("market_cap_change_percentage_24h")
+            if mc_change is not None:
+                emoji = "📈" if mc_change > 0 else "📉"
+                lines.append(f"{emoji} 24h: {mc_change:+.2f}%")
+
+            ath = cg_data.get("ath")
+            ath_change = cg_data.get("ath_change_percentage")
+            ath_date = cg_data.get("ath_date")
+
+            if ath and ath_change is not None:
+                lines.append(f"🏔️ ATH: ${ath:.4f} ({ath_change:+.1f}%)")
+                if ath_date:
+                    ath_dt = datetime.fromtimestamp(ath_date, tz=timezone.utc)
+                    lines.append(f"📅 {ath_dt.strftime('%Y-%m-%d')}")
+
+            circulating = cg_data.get("circulating_supply")
+            max_supply = cg_data.get("max_supply")
+
+            if circulating:
+                supply = f"🪙 Supply: {format_large_number(circulating)}"
+                if max_supply:
+                    percent = (circulating / max_supply) * 100
+                    supply += f" / {format_large_number(max_supply)} ({percent:.1f}%)"
+                lines.append(supply)
+
+            volume = cg_data.get("total_volume_24h")
+            if volume and market_cap:
+                ratio = (volume / market_cap) * 100
+                emoji = "🔥" if ratio > 10 else "📊"
+                lines.append(f"{emoji} Volume/MCap: {ratio:.1f}%")
+
+            cg_price = cg_data.get("current_price")
+            bybit_price = cg_data.get("bybit_price")
+
+            if cg_price and bybit_price:
+                diff = ((bybit_price - cg_price) / cg_price) * 100
+                if abs(diff) > 0.5:
+                    lines.append(
+                        f"ℹ️ Price diff: {diff:+.1f}% (CG: ${cg_price:.4f})"
+                    )
+
+            cached_at = cg_data.get("cached_at")
+            if cached_at:
+                age = int(datetime.now(timezone.utc).timestamp()) - cached_at
+                lines.append(f"🕐 Data: {format_time_ago(age)}")
+
+            coingecko_id = cg_data.get("coingecko_id")
+            if coingecko_id:
+                lines.append(
+                    f"🔗 <a href='https://www.coingecko.com/en/coins/{coingecko_id}'>CoinGecko</a>"
+                )
+
+            return "\n".join(lines)
+
+        except Exception as e:
+            self.logger.error(
+                f"❌ Error formatting CoinGecko data: {e}", exc_info=True
+            )
+            return ""
+
+    # ============================================================
+    # Price change message
+    # ============================================================
     def _format_price_change_message(
         self,
         filter_name: str,
         symbol: str,
         market: str,
         data: dict,
-        url: str
+        url: str,
+        cg_data: Optional[dict] = None,
     ) -> str:
-        """
-        Format price change trigger message.
-        
-        Args:
-            filter_name: Name of triggered filter
-            symbol: Trading pair
-            market: 'spot' or 'futures'
-            data: Trigger data dict
-            url: Bybit trading URL
-        
-        Returns:
-            Formatted message string
-        """
-        price_change = data['price_change_percent']
-        price_from = data['price_from']
-        price_to = data['price_to']
-        volume_period = data['volume_period']
-        volume_24h = data['volume_24h']
-        
-        # Candle range data
-        first_candle_time = data.get('first_candle_timestamp')
-        last_candle_time = data.get('last_candle_timestamp')
-        
-        # Emoji based on direction
+        price_change = data["price_change_percent"]
+        price_from = data["price_from"]
+        price_to = data["price_to"]
+        volume_period = data["volume_period"]
+        volume_24h = data["volume_24h"]
+
+        first_ts = data.get("first_candle_timestamp")
+        last_ts = data.get("last_candle_timestamp")
+
         emoji = "🚀" if price_change > 0 else "📉"
-        
-        # Format market name
         market_name = "Spot" if market == "spot" else "Futures"
-        
-        # Current time
-        now = datetime.now(timezone.utc)
-        event_time = now.strftime('%d.%m.%Y %H:%M:%S UTC')
-        
+        event_time = datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M:%S UTC")
+
         message = f"""{emoji} Сработал фильтр: "{filter_name}"
 ⏰ Время: {event_time}
 
@@ -112,93 +157,84 @@ class TelegramNotifier:
 📦 Объём: ${volume_period:,.0f}
 📊 Объём 24ч: ${volume_24h:,.0f}"""
 
-        # Add candle range information if timestamps are available
-        if first_candle_time and last_candle_time:
-            first_dt = datetime.fromtimestamp(first_candle_time, tz=timezone.utc)
-            last_dt = datetime.fromtimestamp(last_candle_time, tz=timezone.utc)
-            
-            message += f"\n\n📊 Диапазон расчёта:"
-            message += f"\n   🕐 Начало: {first_dt.strftime('%H:%M')} | Цена: ${price_from:.4f}"
-            message += f"\n   🕐 Конец: {last_dt.strftime('%H:%M')} | Цена: ${price_to:.4f}"
-        
+        if first_ts and last_ts:
+            first_dt = datetime.fromtimestamp(first_ts, tz=timezone.utc)
+            last_dt = datetime.fromtimestamp(last_ts, tz=timezone.utc)
+            message += (
+                f"\n\n📊 Диапазон расчёта:"
+                f"\n🕐 Начало: {first_dt.strftime('%H:%M')} | ${price_from:.4f}"
+                f"\n🕐 Конец: {last_dt.strftime('%H:%M')} | ${price_to:.4f}"
+            )
+
         message += f"\n\n🔗 Bybit: {url}"
-        
+
+        if cg_data:
+            cg_data["bybit_price"] = price_to
+            message += self._format_coingecko_data(cg_data)
+
         return message
-    
+
+    # ============================================================
+    # Volume spike message
+    # ============================================================
     def _format_volume_spike_message(
         self,
         filter_name: str,
         symbol: str,
         market: str,
         data: dict,
-        url: str
+        url: str,
+        cg_data: Optional[dict] = None,
     ) -> str:
-        """
-        Format volume spike trigger message.
-        
-        Args:
-            filter_name: Name of triggered filter
-            symbol: Trading pair
-            market: 'spot' or 'futures'
-            data: Trigger data dict
-            url: Bybit trading URL
-        
-        Returns:
-            Formatted message string
-        """
-        spike_coef = data['spike_coefficient']
-        current_vol = data['current_volume']
-        avg_vol = data['average_volume']
-        volume_24h = data['volume_24h']
-        
-        # Optional price change data
-        price_change = data.get('price_change_percent')
-        price_from = data.get('price_from')
-        price_to = data.get('price_to')
-        
-        # Candle range data (timestamps of first and last candles)
-        first_candle_time = data.get('first_candle_timestamp')
-        last_candle_time = data.get('last_candle_timestamp')
-        
-        # Format market name
+        spike = data["spike_coefficient"]
+        current = data["current_volume"]
+        avg = data["average_volume"]
+        volume_24h = data["volume_24h"]
+
+        price_change = data.get("price_change_percent")
+        price_from = data.get("price_from")
+        price_to = data.get("price_to")
+
+        first_ts = data.get("first_candle_timestamp")
+        last_ts = data.get("last_candle_timestamp")
+
         market_name = "Spot" if market == "spot" else "Futures"
-        
-        # Current time
-        now = datetime.now(timezone.utc)
-        event_time = now.strftime('%d.%m.%Y %H:%M:%S UTC')
-        
+        event_time = datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M:%S UTC")
+
         message = f"""🔥 Сработал фильтр: "{filter_name}"
 ⏰ Время: {event_time}
 
 💰 Пара: {symbol}
 📊 Рынок: {market_name}
 
-📈 Всплеск объёма: {spike_coef:.1f}x
-📦 Текущий объём: ${current_vol:,.0f}
-📊 Средний объём: ${avg_vol:,.0f}
+📈 Всплеск объёма: {spike:.1f}x
+📦 Текущий объём: ${current:,.0f}
+📊 Средний объём: ${avg:,.0f}
 📊 Объём 24ч: ${volume_24h:,.0f}"""
-        
-        # Add price change if present
-        if price_change is not None and price_from is not None and price_to is not None:
+
+        if price_change is not None and price_from and price_to:
             message += f"\n\n💵 Цена: ${price_from:.4f} → ${price_to:.4f} ({price_change:+.2f}%)"
-            
-            # Add candle range information if timestamps are available
-            if first_candle_time and last_candle_time:
-                first_dt = datetime.fromtimestamp(first_candle_time, tz=timezone.utc)
-                last_dt = datetime.fromtimestamp(last_candle_time, tz=timezone.utc)
-                
-                message += f"\n📊 Диапазон расчёта:"
-                message += f"\n   🕐 Начало: {first_dt.strftime('%H:%M')} | Цена: ${price_from:.4f}"
-                message += f"\n   🕐 Конец: {last_dt.strftime('%H:%M')} | Цена: ${price_to:.4f}"
-        
+
+            if first_ts and last_ts:
+                first_dt = datetime.fromtimestamp(first_ts, tz=timezone.utc)
+                last_dt = datetime.fromtimestamp(last_ts, tz=timezone.utc)
+                message += (
+                    f"\n📊 Диапазон расчёта:"
+                    f"\n🕐 Начало: {first_dt.strftime('%H:%M')} | ${price_from:.4f}"
+                    f"\n🕐 Конец: {last_dt.strftime('%H:%M')} | ${price_to:.4f}"
+                )
+
         message += f"\n\n🔗 Bybit: {url}"
-        
+
+        if cg_data and price_to:
+            cg_data["bybit_price"] = price_to
+            message += self._format_coingecko_data(cg_data)
+
         return message
-    
-    # ============================================
-    # Send Methods
-    # ============================================
-    
+
+    # ============================================================
+    # Public API
+    # ============================================================
     async def send_trigger_notification(
         self,
         filter_name: str,
@@ -206,126 +242,33 @@ class TelegramNotifier:
         symbol: str,
         market: str,
         data: dict,
-        url: str
+        url: str,
+        cg_data: Optional[dict] = None,
     ) -> bool:
-        """
-        Send trigger notification to Telegram.
-        
-        Args:
-            filter_name: Name of triggered filter
-            filter_type: 'price_change' or 'volume_spike'
-            symbol: Trading pair
-            market: 'spot' or 'futures'
-            data: Trigger data dict
-            url: Bybit trading URL
-        
-        Returns:
-            True if sent successfully, False otherwise
-        
-        Examples:
-            >>> success = await notifier.send_trigger_notification(
-            ...     "5% Pump", "price_change", "BTC/USDT", "spot",
-            ...     {"price_change_percent": 7.3, ...}, "https://..."
-            ... )
-        """
         try:
-            # Format message based on filter type
-            if filter_type == 'price_change':
+            if filter_type == "price_change":
                 message = self._format_price_change_message(
-                    filter_name, symbol, market, data, url
+                    filter_name, symbol, market, data, url, cg_data
                 )
-            elif filter_type == 'volume_spike':
+            elif filter_type == "volume_spike":
                 message = self._format_volume_spike_message(
-                    filter_name, symbol, market, data, url
+                    filter_name, symbol, market, data, url, cg_data
                 )
             else:
-                logger.error(f"Unknown filter type: {filter_type}")
+                self.logger.error(f"Unknown filter type: {filter_type}")
                 return False
-            
-            # Send message
-            await self.bot.send_message(
-                chat_id=self.chat_id,
-                text=message,
-                parse_mode=None,
-                disable_web_page_preview=True
-            )
-            
-            logger.info(
-                f"✅ Telegram notification sent: {filter_name} → {symbol}"
-            )
-            
-            return True
-            
-        except TelegramError as e:
-            logger.error(
-                f"❌ Telegram error sending notification: {e}",
-                exc_info=True
-            )
-            return False
-        
+
+            return await self.send_message(message)
+
         except Exception as e:
-            logger.error(
-                f"❌ Unexpected error sending notification: {e}",
-                exc_info=True
+            self.logger.error(
+                f"❌ Error sending trigger notification: {e}", exc_info=True
             )
             return False
-    
-    async def send_test_message(self) -> bool:
-        """
-        Send test message to verify Telegram configuration.
-        
-        Returns:
-            True if sent successfully
-        
-        Examples:
-            >>> success = await notifier.send_test_message()
-        """
-        try:
-            message = """✅ Тестовое уведомление
-
-Crypto Screener успешно подключен к Telegram!
-
-Фильтры работают корректно."""
-            
-            await self.bot.send_message(
-                chat_id=self.chat_id,
-                text=message,
-                parse_mode=None
-            )
-            
-            logger.info("✅ Test message sent successfully")
-            return True
-            
-        except TelegramError as e:
-            logger.error(f"❌ Telegram error: {e}", exc_info=True)
-            return False
-        
-        except Exception as e:
-            logger.error(f"❌ Error: {e}", exc_info=True)
-            return False
-    
-    async def close(self):
-        """Close bot session."""
-        try:
-            await self.bot.close()
-            logger.info("✅ Telegram bot closed")
-        except Exception as e:
-            logger.error(f"Error closing bot: {e}")
 
 
-def create_notifier(bot_token: str, chat_id: str) -> TelegramNotifier:
-    """
-    Factory function to create TelegramNotifier instance.
-    
-    Args:
-        bot_token: Telegram bot token
-        chat_id: Telegram chat ID
-    
-    Returns:
-        TelegramNotifier instance
-    
-    Examples:
-        >>> notifier = create_notifier("123:ABC", "456789")
-        >>> await notifier.send_test_message()
-    """
-    return TelegramNotifier(bot_token, chat_id)
+# ============================================================
+# Factory
+# ============================================================
+def create_notifier(bot, chat_id: str, logger) -> TelegramNotifier:
+    return TelegramNotifier(bot=bot, chat_id=chat_id, logger=logger)
